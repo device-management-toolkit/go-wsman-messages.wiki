@@ -21,7 +21,7 @@ This guide describes the coding conventions and patterns to follow when adding s
 
 ## 1. Package and Directory Layout
 
-Every WS-MAN class lives in its own directory under the appropriate namespace:
+WS-MAN implementations live under namespace directories:
 
 | Namespace | Path | Description |
 |-----------|------|-------------|
@@ -29,16 +29,22 @@ Every WS-MAN class lives in its own directory under the appropriate namespace:
 | CIM | `pkg/wsman/cim/<classname>/` | DMTF CIM standard classes |
 | IPS | `pkg/wsman/ips/<classname>/` | Intel IPS-specific classes |
 
-Each directory must contain exactly these files:
+Directory contents are pattern-based, not rigid. Most packages include these files:
 
-| File | Purpose |
-|------|---------|
-| `service.go` *(or `settings.go`, `element.go` — matches the exported Go type name)* | Service struct definition and custom method implementations |
-| `types.go` | Input and output struct definitions, and type aliases |
-| `decoder.go` | Class name constants, enums, and `String()` decoders |
-| `decoder_test.go` | Unit tests for all `String()` methods |
-| `marshal.go` | `JSON()` and `YAML()` serialization methods on `Response` |
-| `<name>_test.go` | Table-driven integration-style unit tests for all operations |
+| File | Required | Purpose |
+|------|----------|---------|
+| `<entity>.go` (for example `service.go`, `settings.go`, `element.go`, `proxyservice.go`) | Yes | Main WS-MAN type and custom operations |
+| `types.go` | Usually | Shared input/output type definitions |
+| `decoder.go` | Yes | Class constants, enums, and `String()` decoders |
+| `marshal.go` | Yes | `JSON()` and `YAML()` helpers on response type(s) |
+| `decoder_test.go` | Yes | Unit tests for enum decoders |
+| `<name>_test.go` / `service_test.go` | Yes | Operation tests |
+
+Depending on the package, you may also see:
+
+- `validator.go` and `validator_test.go` for request validation and parsing helpers.
+- Multiple entity files in one package (for example `boot` has multiple class wrappers).
+- Types colocated in entity files instead of `types.go` when that keeps related logic together.
 
 ---
 
@@ -48,10 +54,12 @@ Every `.go` file in the repository must start with the Apache 2.0 copyright head
 
 ```go
 /*********************************************************************
- * Copyright (c) Intel Corporation 2023
+ * Copyright (c) Intel Corporation <YEAR>
  * SPDX-License-Identifier: Apache-2.0
  **********************************************************************/
 ```
+
+Use the same year convention as nearby files in the package when adding new files.
 
 The primary service file also requires a package-level doc comment describing what the class facilitates:
 
@@ -65,7 +73,7 @@ package alarmclock
 
 ## 3. Service Struct and Constructor
 
-Services embed the generic `base.WSManService[Response]`, which automatically provides `Get`, `Enumerate`, `Pull`, `Put`, and `Delete` operations. There is no need to re-implement these.
+Services embed the generic `base.WSManService[Response]`, which automatically provides `Get`, `GetByName`, `GetByInstanceID`, `Enumerate`, `Pull`, and `Put`. There is no need to re-implement these.
 
 ```go
 type Service struct {
@@ -82,13 +90,15 @@ func NewServiceWithClient(wsmanMessageCreator *message.WSManMessageCreator, clie
 
 **Constructor naming convention:** `New<DescriptiveName>WithClient(wsmanMessageCreator *message.WSManMessageCreator, client client.WSMan) <Type>`
 
-Only add methods to the service file for operations **beyond** the standard CRUD set (e.g. `AddAlarm`, `ReadRecords`).
+When a class needs `Delete` or `Create`, add explicit wrapper methods in the class file using `Base.Delete(...)` / `Base.Create(...)` with selectors as needed.
+
+Only add methods to the class file for operations beyond the standard embedded operations (e.g. `AddAlarm`, `ReadRecords`, `Delete(handle string)`).
 
 ---
 
 ## 4. Types (`types.go`)
 
-Organize the file into clearly marked `// INPUTS` and `// OUTPUTS` sections.
+Prefer clearly marked `// INPUTS` and `// OUTPUTS` sections, whether types are in `types.go` or in the main entity file.
 
 ### Response (output) shape
 
@@ -145,6 +155,10 @@ type (
     }
 )
 ```
+
+For `Put` requests, if your struct has field `H string \`xml:"xmlns:h,attr"\``, `base.WSManService.Put()` injects the namespace automatically based on class prefix (`AMT_`, `CIM_`, `IPS_`).
+
+For custom method request structs (for example `AddProxyAccessPoint_INPUT`), set `H` explicitly when constructing input values.
 
 ---
 
@@ -279,7 +293,7 @@ func (acs Service) AddAlarm(input AlarmClockOccurrence) (response Response, err 
 
 ### `<name>_test.go` — Operations test
 
-Use a table-driven test with a shared `wsmantesting.MockClient`. All test cases live inside a single `t.Run()` block:
+Use a table-driven test with a shared `wsmantesting.MockClient`. Keep operation cases grouped under a named `t.Run()` block:
 
 ```go
 func TestPositiveAMT_ClassName(t *testing.T) {
@@ -329,6 +343,8 @@ func TestPositiveAMT_ClassName(t *testing.T) {
     })
 }
 ```
+
+Add a negative-path companion test (for example `TestNegative...`) that sets `client.CurrentMessage = wsmantesting.CurrentMessageError` and asserts error behavior.
 
 Available `wsmantesting` constants for operations and actions:
 
@@ -412,6 +428,136 @@ pkg/wsman/wsmantesting/responses/amt/alarmclock/put.xml
 
 The `CurrentMessage` string you set in the test (e.g. `wsmantesting.CurrentMessageGet` = `"Get"`) is lowercased automatically to form the filename.
 
+When `CurrentMessage` is `"Error"`, `MockClient` returns an empty payload to exercise negative paths; no `error.xml` fixture is required.
+
+### Capture XML from real firmware first
+
+For fixture quality, prefer XML captured from real firmware over SDK documentation samples.
+
+Recommended flow:
+
+1. Run a one-time integration capture test against AMT firmware.
+2. Save `get.xml`, `enumerate.xml`, and `pull.xml` under `pkg/wsman/wsmantesting/responses/<namespace>/<classname>/`.
+3. Use `wsmantesting.MockClient` in normal unit tests so CI stays offline and deterministic.
+
+Example integration capture helper (dummy capture test):
+
+```go
+//go:build integration
+
+/*********************************************************************
+ * Copyright (c) Intel Corporation 2023
+ * SPDX-License-Identifier: Apache-2.0
+ **********************************************************************/
+
+package wifiportconfiguration_test
+
+import (
+    "fmt"
+    "os"
+    "path/filepath"
+    "runtime"
+    "testing"
+
+    "github.com/device-management-toolkit/go-wsman-messages/v2/internal/message"
+    "github.com/device-management-toolkit/go-wsman-messages/v2/pkg/wsman/amt/wifiportconfiguration"
+    "github.com/device-management-toolkit/go-wsman-messages/v2/pkg/wsman/client"
+    "github.com/device-management-toolkit/go-wsman-messages/v2/pkg/wsman/wsmantesting"
+)
+
+func TestCaptureFirmwareXMLWiFiPortConfigurationService(t *testing.T) {
+    params, err := parametersFromEnv()
+    if err != nil {
+        t.Skipf("capture skipped: %v", err)
+    }
+
+    wsmanClient := client.NewWsman(params)
+    wsmanMessageCreator := message.NewWSManMessageCreator(wsmantesting.AMTResourceURIBase)
+    service := wifiportconfiguration.NewWiFiPortConfigurationServiceWithClient(wsmanMessageCreator, wsmanClient)
+    defer wsmanClient.CloseConnection()
+
+    enumerateResponse, err := service.Enumerate()
+    if err != nil {
+        t.Fatalf("enumerate error: %v", err)
+    }
+
+    pullResponse, err := service.Pull(enumerateResponse.Body.EnumerateResponse.EnumerationContext)
+    if err != nil {
+        t.Fatalf("pull error: %v", err)
+    }
+
+    getResponse, err := service.Get()
+    if err != nil {
+        t.Fatalf("get error: %v", err)
+    }
+
+    _, thisFile, _, _ := runtime.Caller(0)
+    defaultOutputDir := filepath.Join(
+        filepath.Dir(thisFile),
+        "..", "..", "..", "wsmantesting", "responses", "amt", "wifiportconfiguration",
+    )
+    outputDir := envOrDefault("OUTPUT_DIR", defaultOutputDir)
+
+    if err := writeFWXML(outputDir, getResponse.XMLOutput, enumerateResponse.XMLOutput, pullResponse.XMLOutput); err != nil {
+        t.Fatalf("write error: %v", err)
+    }
+
+    t.Logf("saved get.xml, enumerate.xml, and pull.xml to %s", outputDir)
+}
+
+func parametersFromEnv() (client.Parameters, error) {
+    target := os.Getenv("AMT_TARGET")
+    username := os.Getenv("AMT_USERNAME")
+    password := os.Getenv("AMT_PASSWORD")
+
+    if target == "" || username == "" || password == "" {
+        return client.Parameters{}, fmt.Errorf("set AMT_TARGET, AMT_USERNAME, and AMT_PASSWORD")
+    }
+
+    return client.Parameters{
+        Target:            target,
+        Username:          username,
+        Password:          password,
+        UseDigest:         true,
+        UseTLS:            true,
+        SelfSignedAllowed: true,
+        LogAMTMessages:    true,
+    }, nil
+}
+
+func writeFWXML(outputDir, getXML, enumerateXML, pullXML string) error {
+    if err := os.MkdirAll(outputDir, 0o755); err != nil {
+        return err
+    }
+
+    files := map[string]string{
+        "get.xml":       getXML,
+        "enumerate.xml": enumerateXML,
+        "pull.xml":      pullXML,
+    }
+
+    for name, contents := range files {
+        path := filepath.Join(outputDir, name)
+        if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+            return err
+        }
+    }
+
+    return nil
+}
+
+func envOrDefault(name, fallback string) string {
+    value := os.Getenv(name)
+    if value == "" {
+        return fallback
+    }
+
+    return value
+}
+```
+
+After capture, switch back to unit tests that use `wsmantesting.MockClient` and committed fixture XML.
+
 ---
 
 ## 10. Registering in the Namespace Messages
@@ -434,7 +580,7 @@ import (
 type Messages struct {
     wsmanMessageCreator *message.WSManMessageCreator
     // existing fields ...
-    ClassName           classname.Service
+    ClassName           classname.<Type>
 }
 ```
 
@@ -443,7 +589,7 @@ type Messages struct {
 ```go
 func NewMessages(client client.WSMan) Messages {
     // ...
-    m.ClassName = classname.NewServiceWithClient(wsmanMessageCreator, client)
+    m.ClassName = classname.New<Type>WithClient(wsmanMessageCreator, client)
     return m
 }
 ```
@@ -457,12 +603,12 @@ The `wsman.Messages` top-level struct (at `pkg/wsman/messages.go`) does not need
 When adding a new WS-MAN class, verify each item:
 
 - [ ] Directory created under the correct namespace (`amt/`, `cim/`, or `ips/`)
-- [ ] `service.go` (or `settings.go` / `element.go`) with `New<Name>WithClient` constructor
-- [ ] `types.go` with `Response`, `Body`, `PullResponse`, and class-specific structs
+- [ ] Main class file (for example `service.go`, `settings.go`, `proxyservice.go`) with `New<Name>WithClient` constructor
+- [ ] Input/output types added (in `types.go` or colocated in class file)
 - [ ] `decoder.go` with class name constant and all enum `String()` decoders
 - [ ] `decoder_test.go` testing every enum including an out-of-range fallback
-- [ ] `marshal.go` with `JSON()` and `YAML()` on `*Response`
-- [ ] `<name>_test.go` with `TestJson`, `TestYaml`, and table-driven operation tests
+- [ ] `marshal.go` with `JSON()` and `YAML()` on relevant response type(s)
+- [ ] `<name>_test.go` / `service_test.go` with `TestJson`, `TestYaml`, positive operation tests, and negative-path tests
 - [ ] XML fixture files in `pkg/wsman/wsmantesting/responses/<namespace>/<classname>/`
 - [ ] Class registered in the namespace `messages.go` struct and `NewMessages()`
 - [ ] Apache 2.0 copyright header on every `.go` file
